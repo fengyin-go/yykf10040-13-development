@@ -31,6 +31,30 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
+    def transaction(self):
+        """跨模块原子事务：一个 BEGIN IMMEDIATE 连接内可读写多份 JSON 记录。
+
+        SQLite 的写锁会把并发写入串行化，班次批量签收的容量校验与回执登记
+        因此可以在同一事务内完成，两个班次并发抢同一段浇筑量时只有一方成功。
+        """
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def load_module(db, module):
+        return Store.read(db, module)
+
+    @staticmethod
+    def save_module(db, module, records):
+        """Upsert 一份模块 JSON；新增模块名也不会丢失写入。"""
+        db.execute(
+            "INSERT INTO modules (name, records) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+            (module, json.dumps(records, ensure_ascii=False)),
+        )
+
+    @contextmanager
     def edit(self, module):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -38,10 +62,7 @@ class Store:
             token = self.active.set((db, module, records))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                self.save_module(db, module, records)
             finally:
                 self.active.reset(token)
 
